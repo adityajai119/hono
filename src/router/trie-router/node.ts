@@ -120,6 +120,9 @@ export class Node<T> {
 
         for (const child of node.#patterns) {
           const pattern = child.#pattern!
+          if (isLast && child === nextNode) {
+            continue
+          }
           const params = node.#params === emptyParams ? {} : { ...node.#params }
 
           // Wildcard

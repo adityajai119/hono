@@ -22,6 +22,14 @@ describe('TrieRouter - alternation in a constrained param', () => {
   })
 })
 
+describe('TrieRouter - literal * path segment', () => {
+  it('Should not match a wildcard handler twice', () => {
+    const router = new TrieRouter<string>()
+    router.add('ALL', '/a/*', 'wildcard')
+    expect(router.match('GET', '/a/*')[0].map(([h]) => h)).toEqual(['wildcard'])
+  })
+})
+
 describe('TrieRouter', () => {
   runTest({
     newRouter: () => new TrieRouter(),
