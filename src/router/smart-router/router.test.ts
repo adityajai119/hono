@@ -17,3 +17,20 @@ describe('SmartRouter', () => {
       }),
   })
 })
+
+describe('A parameter pattern that can match `/`', () => {
+  it('Should fall back to TrieRouter and match the routes through a greedy parameter', () => {
+    const router = new SmartRouter<string>({
+      routers: [new RegExpRouter<string>(), new TrieRouter<string>()],
+    })
+    router.add('ALL', '/:r{.+}', 'middleware')
+    router.add('GET', '/:p{.+}/x', 'handler')
+
+    const [res] = router.match('GET', '/a/b/x')
+    expect(res).toEqual([
+      ['middleware', { r: 'a/b/x' }],
+      ['handler', { p: 'a/b' }],
+    ])
+    expect(router.name).toBe('SmartRouter + TrieRouter')
+  })
+})

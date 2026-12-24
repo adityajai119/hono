@@ -46,11 +46,159 @@ function compareKey(a: string, b: string): number {
   return a.length === b.length ? (a < b ? -1 : 1) : b.length - a.length
 }
 
+type RegexAtom = { kind: 'char'; code: number } | { kind: 'class'; slash: 'yes' | 'maybe' | 'no' }
+
+// Read the escape sequence at `pattern[i]`, the character after a backslash.
+const readEscape = (pattern: string, i: number): [RegexAtom, number] => {
+  const e = pattern[i]
+  switch (e) {
+    case 'D':
+    case 'W':
+    case 'S':
+      // a negated shorthand: all but one kind of character, `/` included
+      return [{ kind: 'class', slash: 'yes' }, i + 1]
+    case 'p':
+    case 'P':
+    case 'k':
+      // a unicode property class, a named backreference, or an octal escape
+      return [{ kind: 'class', slash: 'maybe' }, i + 1]
+    case 'd':
+    case 's':
+    case 'w':
+      return [{ kind: 'class', slash: 'no' }, i + 1]
+    case 'c':
+      // a control character, never `/`
+      return [{ kind: 'char', code: 0 }, i + 2]
+    case 'x': {
+      const code = parseInt(pattern.slice(i + 1, i + 3), 16)
+      return [{ kind: 'char', code }, i + 3]
+    }
+    case 'u': {
+      if (pattern[i + 1] === '{') {
+        const end = pattern.indexOf('}', i + 2)
+        return [{ kind: 'char', code: parseInt(pattern.slice(i + 2, end), 16) }, end + 1]
+      }
+      return [{ kind: 'char', code: parseInt(pattern.slice(i + 1, i + 5), 16) }, i + 5]
+    }
+    case '0':
+      // `\0` followed by octal digits is a legacy octal escape, which can be `/` (`\057`)
+      return /[0-7]/.test(pattern[i + 1] ?? '')
+        ? [{ kind: 'class', slash: 'maybe' }, i + 1]
+        : [{ kind: 'char', code: 0 }, i + 1]
+    default:
+      if (e >= '1' && e <= '9') {
+        // a backreference or a legacy octal escape
+        return [{ kind: 'class', slash: 'maybe' }, i + 1]
+      }
+      // an escaped character is a literal (`\/` is `/`; `\n`, `\t` and the like are not)
+      return [{ kind: 'char', code: pattern.charCodeAt(i) }, i + 1]
+  }
+}
+
+// Read the character class starting at `pattern[start]` (`[`) and tell whether it can match `/`.
+const readClass = (pattern: string, start: number): [boolean, number] => {
+  const len = pattern.length
+  let i = start + 1
+  let negated = false
+  if (pattern[i] === '^') {
+    negated = true
+    i++
+  }
+  if (pattern[i] === ']') {
+    // `[]` matches nothing, `[^]` matches any character, `/` included
+    return [negated, i + 1]
+  }
+
+  let contains = false // `/` is in the class
+  let maybe = false // `/` may be in the class
+  let previous: number | null = null
+  let rangeStart: number | null = null
+  while (i < len) {
+    const c = pattern[i]
+    if (c === ']') {
+      return [negated ? !contains : contains || maybe, i + 1]
+    }
+
+    let atom: RegexAtom
+    if (c === '-' && previous !== null && pattern[i + 1] !== ']' && i + 1 < len) {
+      rangeStart = previous
+      previous = null
+      i++
+      continue
+    }
+    if (c === '\\') {
+      ;[atom, i] = readEscape(pattern, i + 1)
+    } else {
+      atom = { kind: 'char', code: pattern.charCodeAt(i) }
+      i++
+    }
+
+    if (rangeStart !== null) {
+      if (atom.kind === 'char') {
+        if (rangeStart <= 47 && 47 <= atom.code) {
+          contains = true
+        }
+      } else if (atom.slash !== 'no') {
+        maybe = true
+      }
+      rangeStart = null
+    } else if (atom.kind === 'char') {
+      if (atom.code === 47) {
+        contains = true
+      }
+      previous = atom.code
+    } else {
+      if (atom.slash === 'yes') {
+        contains = true
+      } else if (atom.slash === 'maybe') {
+        maybe = true
+      }
+      previous = null
+    }
+  }
+  return [negated ? !contains : contains || maybe, i]
+}
+
+/**
+ * Whether the RegExp source `pattern` can match a string containing `/`.
+ *
+ * A parameter whose pattern can match `/` is not confined to one path segment. When its
+ * node both ends a route and has longer routes below it, the shorter route's end marker
+ * `$()` always wins the alternation after the greedy capture, so the longer routes never
+ * match. A shape like that is reported as an unsupported path instead, and SmartRouter
+ * falls back to TrieRouter.
+ *
+ * Anything this can not prove free of `/` is treated as one that can match it.
+ */
+const canMatchSlash = (pattern: string): boolean => {
+  for (let i = 0, len = pattern.length; i < len; i++) {
+    const c = pattern[i]
+    if (c === '\\') {
+      const [atom, next] = readEscape(pattern, i + 1)
+      if (atom.kind === 'char' ? atom.code === 47 : atom.slash !== 'no') {
+        return true
+      }
+      i = next - 1
+    } else if (c === '[') {
+      const [match, next] = readClass(pattern, i)
+      if (match) {
+        return true
+      }
+      i = next - 1
+    } else if (c === '.' || c === '/') {
+      return true
+    }
+  }
+  return false
+}
+
 export class Node {
   // handler index of a dynamic path, or -1 for a static path terminal
   #index?: number
   #varIndex?: number
   #children: Record<string, Node> = createNullObject()
+  // this node's edge is a parameter whose pattern can match `/`
+  #crossesSlash = false
 
   insert(
     tokens: readonly string[],
@@ -62,6 +210,11 @@ export class Node {
     // eslint-disable-next-line @typescript-eslint/no-this-alias
     let node: Node = this
     for (let i = 0, len = tokens.length; i < len; i++) {
+      if (node.#crossesSlash && node.#index !== undefined) {
+        // the end marker of the route ending here would always be taken before
+        // the rest of this path when the pattern can match `/`
+        throw PATH_ERROR
+      }
       const token = tokens[i]
       const pattern =
         token.length === 1
@@ -123,6 +276,7 @@ export class Node {
             }
           }
           nextNode = node.#children[regexpStr] = new Node()
+          nextNode.#crossesSlash = canMatchSlash(regexpStr)
         }
         if (name !== '') {
           nextNode.#varIndex ??= context.varIndex++
@@ -148,6 +302,10 @@ export class Node {
       node = nextNode
     }
 
+    if (node.#crossesSlash && Object.keys(node.#children).length !== 0) {
+      // a route already passes through this parameter to a longer route
+      throw PATH_ERROR
+    }
     if (node.#index !== undefined) {
       throw PATH_ERROR
     }
